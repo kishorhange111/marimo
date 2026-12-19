@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import math
 from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any, assert_never, overload
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
 
     import polars as pl
     from narwhals import Schema
+    from narwhals.dtypes import DType
     from narwhals.expr import Expr
     from typing_extensions import TypeIs
 
@@ -648,7 +650,8 @@ class NarwhalsTransformHandler(TransformHandler[DataFrame]):
                 "Pivot transform requires at least one index column and or value column."
             )
 
-        columns = df.collect_schema().names()
+        schema = df.collect_schema()
+        columns = schema.names()
         if not transform.index_column_ids:
             index_columns = list(
                 filter(
@@ -683,43 +686,69 @@ class NarwhalsTransformHandler(TransformHandler[DataFrame]):
             .rows()
         )
 
-        dfs = []
+        if not raw_pivot_columns or not value_columns:
+            return df.select(*index_columns).unique().sort(by=index_columns)
+
+        existing_columns = set(columns)
+        temp_prefix = "__marimo_pivot_"
+        while any(name.startswith(temp_prefix) for name in existing_columns):
+            temp_prefix = f"_{temp_prefix}"
+
+        masked_columns: list[nw.Expr] = []
+        aggs: list[nw.Expr] = []
+        temp_idx = 0
+
         for raw_pivot_column in raw_pivot_columns:
-            aggs = []
             mask = reduce(
                 lambda x, y: x & y,
                 [
-                    nw.col(on_col) == on_val
+                    _pivot_column_match_expr(on_col, on_val, schema[on_col])
                     for on_col, on_val in zip(
                         transform.column_ids, raw_pivot_column, strict=False
                     )
                 ],
             )
-            for value_column in value_columns:
-                expr = nw.col(value_column).alias(
-                    f"{value_column}_{'_'.join(map(str, raw_pivot_column))}_{transform.aggregation}"
+            pivot_suffix = "_".join(map(str, raw_pivot_column))
+            if transform.aggregation == "count":
+                temp_col = f"{temp_prefix}{temp_idx}"
+                temp_idx += 1
+                masked_columns.append(
+                    nw.when(mask).then(nw.lit(1)).alias(temp_col)
                 )
-                if transform.aggregation == "count":
-                    aggs.append(expr.len())
-                elif transform.aggregation == "sum":
-                    aggs.append(expr.sum())
-                elif transform.aggregation == "mean":
-                    aggs.append(expr.mean())
-                elif transform.aggregation == "median":
-                    aggs.append(expr.median())
-                elif transform.aggregation == "min":
-                    aggs.append(expr.min())
-                elif transform.aggregation == "max":
-                    aggs.append(expr.max())
-                else:
-                    raise ValueError(
-                        f"Unsupported aggregation function: {transform.aggregation}"
+                for value_column in value_columns:
+                    output_col = f"{value_column}_{pivot_suffix}_{transform.aggregation}"
+                    aggs.append(nw.col(temp_col).count().alias(output_col))
+            else:
+                for value_column in value_columns:
+                    temp_col = f"{temp_prefix}{temp_idx}"
+                    temp_idx += 1
+                    output_col = f"{value_column}_{pivot_suffix}_{transform.aggregation}"
+                    masked_columns.append(
+                        nw.when(mask)
+                        .then(nw.col(value_column))
+                        .alias(temp_col)
                     )
-            dfs.append(df.filter(mask).group_by(*index_columns).agg(*aggs))
+                    expr = nw.col(temp_col)
+                    if transform.aggregation == "sum":
+                        aggs.append(expr.sum().alias(output_col))
+                    elif transform.aggregation == "mean":
+                        aggs.append(expr.mean().alias(output_col))
+                    elif transform.aggregation == "median":
+                        aggs.append(expr.median().alias(output_col))
+                    elif transform.aggregation == "min":
+                        aggs.append(expr.min().alias(output_col))
+                    elif transform.aggregation == "max":
+                        aggs.append(expr.max().alias(output_col))
+                    else:
+                        raise ValueError(
+                            f"Unsupported aggregation function: {transform.aggregation}"
+                        )
 
-        result = df.select(*index_columns).unique()
-        for df_ in dfs:
-            result = result.join(df_, on=index_columns, how="left")
+        result = (
+            df.with_columns(*masked_columns)
+            .group_by(*index_columns, drop_null_keys=False)
+            .agg(*aggs)
+        )
         if transform.aggregation in {"count", "sum"}:
             result = result.with_columns(
                 nw.exclude(*index_columns).fill_null(0)
@@ -764,6 +793,23 @@ class NarwhalsTransformHandler(TransformHandler[DataFrame]):
                 # In case it is not a SQL backend
                 return None
         return None
+
+
+def _pivot_column_match_expr(
+    column_name: str, value: Any, dtype: DType
+) -> nw.Expr:
+    if value is None or type(value).__name__ in {"NAType", "NaTType"}:
+        return nw.col(column_name).is_null()
+    if isinstance(value, float) or dtype.is_float():
+        try:
+            if math.isnan(value):
+                if dtype.is_float():
+                    return nw.col(column_name).is_nan()
+                return nw.col(column_name).is_null()
+        except TypeError:
+            pass
+    expr: nw.Expr = nw.col(column_name) == value
+    return expr
 
 
 def _is_polars_dataframe_or_lazyframe(

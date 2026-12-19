@@ -307,11 +307,12 @@ def python_print_pandas(
         )
         pivot_code = f"{df_name}.pivot_table({args}).sort_index(axis=0)"
         # Fill NaN with 0 for count/sum aggregations to match narwhals behavior
-        fill_code = (
-            f"{df_name} = {df_name}.fillna(0)"
-            if agg_func in ("count", "sum")
-            else ""
-        )
+        if agg_func == "count":
+            fill_code = f'{df_name} = {df_name}.fillna(0).astype("int64")'
+        elif agg_func == "sum":
+            fill_code = f"{df_name} = {df_name}.fillna(0)"
+        else:
+            fill_code = ""
         flatten_columns_code = (
             f"{df_name}.columns = ["
             f"f\"{{'_'.join(map(str, col)).strip()}}_{agg_func}\" "

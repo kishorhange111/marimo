@@ -1,6 +1,7 @@
 # Copyright 2026 Marimo. All rights reserved.
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, cast
@@ -176,6 +177,14 @@ def assert_frame_not_equal(df1: DataFrameType, df2: DataFrameType) -> None:
 def df_size(df: DataFrameType) -> int:
     nw_df = collect_df(df)
     return nw_df.shape[0]
+
+
+def _is_null_value(value: Any) -> bool:
+    return (
+        value is None
+        or type(value).__name__ in {"NAType", "NaTType"}
+        or (isinstance(value, float) and math.isnan(value))
+    )
 
 
 class TestTransformHandler:
@@ -2222,6 +2231,319 @@ class TestTransformHandler:
         result = apply(df, transform)
         nw_result = nw.from_native(result)
         assert nw_result.schema["flag"] == nw.Boolean
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "df",
+        create_test_dataframes(
+            {
+                "store": ["north", None, "north", "south"],
+                "quarter": ["q1", "q1", "q2", "q1"],
+                "amount": [10.0, 7.0, 30.0, 40.0],
+            }
+        ),
+    )
+    def test_pivot_preserves_null_index_keys(df: DataFrameType) -> None:
+        """Pivot must preserve aggregated values when index keys are null."""
+        transform = PivotTransform(
+            type=TransformType.PIVOT,
+            column_ids=["quarter"],
+            index_column_ids=["store"],
+            value_column_ids=["amount"],
+            aggregation="sum",
+        )
+        nw_result = collect_df(apply(df, transform))
+        rows = {
+            row[0]: {"amount_q1_sum": row[1], "amount_q2_sum": row[2]}
+            for row in nw_result.select(
+                "store", "amount_q1_sum", "amount_q2_sum"
+            ).iter_rows()
+        }
+        assert len(rows) == 3
+        null_keys = [k for k in rows if _is_null_value(k)]
+        assert len(null_keys) == 1
+        assert rows[null_keys[0]] == {
+            "amount_q1_sum": 7.0,
+            "amount_q2_sum": 0.0,
+        }
+        assert rows["north"] == {"amount_q1_sum": 10.0, "amount_q2_sum": 30.0}
+        assert rows["south"] == {"amount_q1_sum": 40.0, "amount_q2_sum": 0.0}
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "df",
+        create_test_dataframes(
+            {
+                "store": ["north", None, "north", "south"],
+                "quarter": ["q1", None, "q2", None],
+                "amount": [10.0, 7.0, 30.0, 40.0],
+            }
+        ),
+    )
+    def test_pivot_preserves_null_pivot_column_values(
+        df: DataFrameType,
+    ) -> None:
+        """Pivot must preserve values when pivot column keys (and index keys) are null."""
+        transform = PivotTransform(
+            type=TransformType.PIVOT,
+            column_ids=["quarter"],
+            index_column_ids=["store"],
+            value_column_ids=["amount"],
+            aggregation="sum",
+        )
+        nw_result = collect_df(apply(df, transform))
+        null_cols = [
+            c
+            for c in nw_result.columns
+            if c not in {"store", "amount_q1_sum", "amount_q2_sum"}
+        ]
+        assert len(null_cols) == 1
+        null_col = null_cols[0]
+        rows = {
+            row[0]: {
+                "null_col": row[1],
+                "amount_q1_sum": row[2],
+                "amount_q2_sum": row[3],
+            }
+            for row in nw_result.select(
+                "store", null_col, "amount_q1_sum", "amount_q2_sum"
+            ).iter_rows()
+        }
+        assert len(rows) == 3
+        null_keys = [k for k in rows if _is_null_value(k)]
+        assert len(null_keys) == 1
+        assert rows[null_keys[0]] == {
+            "null_col": 7.0,
+            "amount_q1_sum": 0.0,
+            "amount_q2_sum": 0.0,
+        }
+        assert rows["north"] == {
+            "null_col": 0.0,
+            "amount_q1_sum": 10.0,
+            "amount_q2_sum": 30.0,
+        }
+        assert rows["south"] == {
+            "null_col": 40.0,
+            "amount_q1_sum": 0.0,
+            "amount_q2_sum": 0.0,
+        }
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "df",
+        create_test_dataframes(
+            {
+                "store": ["north", None, None, "south"],
+                "quarter": ["q1", "q1", None, "q1"],
+                "amount": [10.0, 4.0, 8.0, 40.0],
+            }
+        ),
+    )
+    def test_pivot_null_keys_count_and_mean(df: DataFrameType) -> None:
+        """Pivot count and mean aggregations work when index/pivot keys are null."""
+        count_transform = PivotTransform(
+            type=TransformType.PIVOT,
+            column_ids=["quarter"],
+            index_column_ids=["store"],
+            value_column_ids=["amount"],
+            aggregation="count",
+        )
+        count_result = collect_df(apply(df, count_transform))
+        count_null_cols = [
+            c
+            for c in count_result.columns
+            if c not in {"store", "amount_q1_count"}
+        ]
+        assert len(count_null_cols) == 1
+        count_null_col = count_null_cols[0]
+        count_rows = {
+            row[0]: {"null_col": row[1], "amount_q1_count": row[2]}
+            for row in count_result.select(
+                "store", count_null_col, "amount_q1_count"
+            ).iter_rows()
+        }
+        null_keys = [k for k in count_rows if _is_null_value(k)]
+        assert len(null_keys) == 1
+        assert count_rows[null_keys[0]] == {
+            "null_col": 1,
+            "amount_q1_count": 1,
+        }
+        assert count_rows["north"] == {
+            "null_col": 0,
+            "amount_q1_count": 1,
+        }
+
+        mean_transform = PivotTransform(
+            type=TransformType.PIVOT,
+            column_ids=["quarter"],
+            index_column_ids=["store"],
+            value_column_ids=["amount"],
+            aggregation="mean",
+        )
+        mean_result = collect_df(apply(df, mean_transform))
+        mean_null_cols = [
+            c
+            for c in mean_result.columns
+            if c not in {"store", "amount_q1_mean"}
+        ]
+        assert len(mean_null_cols) == 1
+        mean_null_col = mean_null_cols[0]
+        mean_rows = {
+            row[0]: {"null_col": row[1], "amount_q1_mean": row[2]}
+            for row in mean_result.select(
+                "store", mean_null_col, "amount_q1_mean"
+            ).iter_rows()
+        }
+        null_keys = [k for k in mean_rows if _is_null_value(k)]
+        assert len(null_keys) == 1
+        assert mean_rows[null_keys[0]]["null_col"] == 8.0
+        assert mean_rows[null_keys[0]]["amount_q1_mean"] == 4.0
+        assert mean_rows["north"]["amount_q1_mean"] == 10.0
+        assert _is_null_value(mean_rows["north"]["null_col"])
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "df",
+        create_test_dataframes(
+            {
+                "region": ["east", "east", None],
+                "store": ["north", None, "south"],
+                "year": ["2025", "2025", "2025"],
+                "quarter": ["q1", None, "q1"],
+                "amount": [10.0, 7.0, 40.0],
+            }
+        ),
+    )
+    def test_pivot_composite_null_index_and_pivot_columns(
+        df: DataFrameType,
+    ) -> None:
+        """Pivot preserves partial-null composite index and pivot keys."""
+        transform = PivotTransform(
+            type=TransformType.PIVOT,
+            column_ids=["year", "quarter"],
+            index_column_ids=["region", "store"],
+            value_column_ids=["amount"],
+            aggregation="sum",
+        )
+        nw_result = collect_df(apply(df, transform))
+        null_cols = [
+            c
+            for c in nw_result.columns
+            if c not in {"region", "store", "amount_2025_q1_sum"}
+        ]
+        assert len(null_cols) == 1
+        null_col = null_cols[0]
+        rows = list(
+            nw_result.select(
+                "region", "store", "amount_2025_q1_sum", null_col
+            ).iter_rows()
+        )
+        assert len(rows) == 3
+        east_null_rows = [
+            row for row in rows if row[0] == "east" and _is_null_value(row[1])
+        ]
+        assert len(east_null_rows) == 1
+        assert east_null_rows[0][2] == 0.0
+        assert east_null_rows[0][3] == 7.0
+
+        null_south_rows = [
+            row for row in rows if _is_null_value(row[0]) and row[1] == "south"
+        ]
+        assert len(null_south_rows) == 1
+        assert null_south_rows[0][2] == 40.0
+        assert null_south_rows[0][3] == 0.0
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "df",
+        create_test_dataframes(
+            {
+                "store": ["north", None, "south"],
+                "bucket": [1.0, None, 1.0],
+                "amount": [10.0, 7.0, 40.0],
+            }
+        ),
+    )
+    def test_pivot_float_nan_pivot_column_values(df: DataFrameType) -> None:
+        """Pivot matches missing values in float pivot columns across backends."""
+        transform = PivotTransform(
+            type=TransformType.PIVOT,
+            column_ids=["bucket"],
+            index_column_ids=["store"],
+            value_column_ids=["amount"],
+            aggregation="sum",
+        )
+        nw_result = collect_df(apply(df, transform))
+        non_null_cols = [
+            c
+            for c in nw_result.columns
+            if c != "store" and ("1.0" in c or "_1_" in c)
+        ]
+        null_cols = [
+            c
+            for c in nw_result.columns
+            if c != "store" and c not in non_null_cols
+        ]
+        assert len(non_null_cols) == 1
+        assert len(null_cols) == 1
+        rows = list(
+            nw_result.select(
+                "store", non_null_cols[0], null_cols[0]
+            ).iter_rows()
+        )
+        null_store_rows = [row for row in rows if _is_null_value(row[0])]
+        assert len(null_store_rows) == 1
+        assert null_store_rows[0][1] == 0.0
+        assert null_store_rows[0][2] == 7.0
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "df",
+        create_test_dataframes(
+            {
+                "store": ["north", None, None],
+                "quarter": ["q1", None, None],
+                "amount": [10.0, 7.0, None],
+                "units": [1, 2, 3],
+            }
+        ),
+    )
+    def test_pivot_count_multiple_values_with_null_values(
+        df: DataFrameType,
+    ) -> None:
+        """Pivot count counts matching rows even with multiple value columns and nulls."""
+        transform = PivotTransform(
+            type=TransformType.PIVOT,
+            column_ids=["quarter"],
+            index_column_ids=["store"],
+            value_column_ids=["amount", "units"],
+            aggregation="count",
+        )
+        nw_result = collect_df(apply(df, transform))
+        amount_null_cols = [
+            c
+            for c in nw_result.columns
+            if c.startswith("amount_") and c != "amount_q1_count"
+        ]
+        units_null_cols = [
+            c
+            for c in nw_result.columns
+            if c.startswith("units_") and c != "units_q1_count"
+        ]
+        assert len(amount_null_cols) == 1
+        assert len(units_null_cols) == 1
+        rows = list(
+            nw_result.select(
+                "store",
+                amount_null_cols[0],
+                units_null_cols[0],
+                "amount_q1_count",
+                "units_q1_count",
+            ).iter_rows()
+        )
+        null_store_rows = [row for row in rows if _is_null_value(row[0])]
+        assert len(null_store_rows) == 1
+        assert null_store_rows[0][1:] == (2, 2, 0, 0)
 
     @staticmethod
     @pytest.mark.parametrize(
